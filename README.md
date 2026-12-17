@@ -8,7 +8,7 @@ It is useful when you keep standalone HTML reports, diagrams, dashboards, or int
 
 - Embed a vault-local `.html` file in an iframe.
 - Use explicit vault-relative paths or `auto` mode.
-- Optional fixed iframe height.
+- Optional fixed iframe width and height, with drag-to-resize saved in the note.
 - Automatic height mode when no height is provided.
 - Preserves UTF-8 text and supports relative assets with a generated `<base>` URL.
 - Injects fallback theme variables for common tab/card HTML layouts.
@@ -64,6 +64,18 @@ examples/sample.html
 ````
 
 The second line may be a number or a pixel value such as `900px`.
+
+### Set width and height or drag to resize
+
+````markdown
+```html-embed
+examples/sample.html
+800
+500
+```
+````
+
+The second and third lines set the width and height in pixels. Drag the bottom-right corner to resize the embed; the resulting dimensions are written back to the code block. The width is limited by the available note width. The two-line height-only format remains supported.
 
 ### Use auto mode
 
