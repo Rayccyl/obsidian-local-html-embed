@@ -1,4 +1,4 @@
-const { Plugin, TFile, Notice } = require('obsidian');
+const { Plugin, TFile, Notice, MarkdownRenderChild } = require('obsidian');
 
 const INJECTED_THEME_CSS = `
 :root {
@@ -154,9 +154,13 @@ module.exports = class LocalHtmlEmbedPlugin extends Plugin {
         .filter(Boolean);
 
       const inputPath = lines[0];
-      const heightLine = lines[1] || '';
-      const heightMatch = heightLine.match(/^(\d+)(px)?$/i);
-      const requestedHeight = heightMatch ? Number(heightMatch[1]) : null;
+      const parseSize = (line) => {
+        const match = (line || '').match(/^(\d+)(?:px)?$/i);
+        return match && Number(match[1]) > 0 ? Number(match[1]) : null;
+      };
+      // Preserve the original path + height format; three lines mean width + height.
+      const requestedWidth = lines.length >= 3 ? parseSize(lines[1]) : null;
+      const requestedHeight = parseSize(lines.length >= 3 ? lines[2] : lines[1]);
       const height = requestedHeight ? `${requestedHeight}px` : '720px';
 
       const renderMessage = (title, detail, level = 'info') => {
@@ -183,7 +187,7 @@ module.exports = class LocalHtmlEmbedPlugin extends Plugin {
       };
 
       if (!inputPath) {
-        renderMessage('html-embed 缺少文件路径', '用法：第一行写 vault 内 html 路径，或写 auto 自动匹配同目录同名 .html；第二行可选写高度，例如 900；不写高度则自动按最大 tab 内容撑开。', 'error');
+        renderMessage('html-embed 缺少文件路径', '用法：第一行写 vault 内 html 路径，或写 auto 自动匹配同目录同名 .html；第二行可选写高度；也可以写三行：路径、宽度、高度（单位为像素）。', 'error');
         return;
       }
 
@@ -222,26 +226,116 @@ module.exports = class LocalHtmlEmbedPlugin extends Plugin {
         const blobUrl = URL.createObjectURL(blob);
 
         const wrapper = el.createDiv({ cls: 'local-html-embed-wrapper' });
-        wrapper.style.width = '100%';
+        wrapper.style.width = requestedWidth ? `${requestedWidth}px` : '100%';
+        wrapper.style.display = 'flex';
+        wrapper.style.flexDirection = 'column';
+        wrapper.style.resize = 'both';
+        wrapper.style.minWidth = '100px';
+        wrapper.style.minHeight = '140px';
+        wrapper.style.maxWidth = '100%';
+        wrapper.style.boxSizing = 'border-box';
         wrapper.style.margin = '8px 0 16px';
         wrapper.style.border = '1px solid var(--background-modifier-border)';
         wrapper.style.borderRadius = '12px';
-        wrapper.style.overflow = 'hidden';
+        wrapper.style.overflow = 'auto';
         wrapper.style.background = 'var(--background-primary)';
 
         const meta = wrapper.createDiv({ cls: 'local-html-embed-meta' });
+        meta.style.flex = 'none';
         meta.style.padding = '8px 12px';
         meta.style.fontSize = '12px';
         meta.style.color = 'var(--text-muted)';
         meta.style.borderBottom = '1px solid var(--background-modifier-border)';
-        meta.setText(`HTML Embed · ${targetPath} · ${requestedHeight ? `高度 ${height}` : '高度自动'}`);
+        meta.setText(`HTML Embed · ${targetPath} · ${requestedWidth ? `宽度 ${requestedWidth}px · ` : ''}${requestedHeight ? `高度 ${height}` : '高度自动'}`);
 
-        const iframe = wrapper.createEl('iframe');
+        const frameBox = wrapper.createDiv({ cls: 'local-html-embed-resizable' });
+        wrapper.style.height = `${(requestedHeight || 720) + meta.offsetHeight + 2}px`;
+        frameBox.style.width = '100%';
+        frameBox.style.flex = '1 1 auto';
+        frameBox.style.minHeight = '0';
+        frameBox.style.overflow = 'hidden';
+        let manuallyResized = false;
+        let resizeStart = null;
+        const saveSize = async () => {
+          if (!resizeStart) return;
+          const start = resizeStart;
+          resizeStart = null;
+          const width = Math.round(wrapper.getBoundingClientRect().width);
+          const frameHeight = Math.round(frameBox.getBoundingClientRect().height);
+          if (Math.abs(width - start.width) < 1 && Math.abs(frameHeight - start.height) < 1) return;
+
+          const section = ctx.getSectionInfo(el);
+          const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+          if (!section || !(file instanceof TFile)) {
+            new Notice('无法定位 html-embed 代码块，尺寸未保存');
+            return;
+          }
+          const replaceBlock = (block) => {
+            const match = block.match(/^(\s*)(`{3,}|~{3,})html-embed[^\n]*\r?\n([\s\S]*?)\r?\n\s*\2\s*$/i);
+            if (!match || match[3].trim() !== source.trim()) return null;
+            const newline = block.includes('\r\n') ? '\r\n' : '\n';
+            const bodyLines = match[3].split(/\r?\n/);
+            const nonempty = [];
+            bodyLines.forEach((line, index) => { if (line.trim()) nonempty.push(index); });
+            if (!nonempty.length) return null;
+            // Keep the path and any additional content, replacing only size lines.
+            if (nonempty.length >= 3) {
+              bodyLines[nonempty[1]] = String(width);
+              bodyLines[nonempty[2]] = String(frameHeight);
+            } else if (nonempty.length === 2) {
+              bodyLines.splice(nonempty[1], 1, String(width), String(frameHeight));
+            } else {
+              bodyLines.splice(nonempty[0] + 1, 0, String(width), String(frameHeight));
+            }
+            const firstBreak = block.indexOf('\n') + 1;
+            const lastBreak = block.lastIndexOf('\n');
+            const closing = block.slice(lastBreak + 1);
+            return block.slice(0, firstBreak) + bodyLines.join(newline) + newline + closing;
+          };
+          try {
+            const leaf = this.app.workspace.getLeavesOfType('markdown').find((item) =>
+              item.view.file?.path === file.path && item.view.editor);
+            if (leaf) {
+              const editor = leaf.view.editor;
+              const from = { line: section.lineStart, ch: 0 };
+              const to = { line: section.lineEnd, ch: editor.getLine(section.lineEnd).length };
+              const updated = replaceBlock(editor.getRange(from, to));
+              if (updated === null) throw new Error('代码块已发生变化');
+              editor.replaceRange(updated, from, to);
+            } else {
+              await this.app.vault.process(file, (content) => {
+                const rows = content.split('\n');
+                const block = rows.slice(section.lineStart, section.lineEnd + 1).join('\n');
+                const updated = replaceBlock(block);
+                if (updated === null) throw new Error('代码块已发生变化');
+                rows.splice(section.lineStart, section.lineEnd - section.lineStart + 1, updated);
+                return rows.join('\n');
+              });
+            }
+          } catch (error) {
+            console.error('local-html-embed size save failed', error);
+            new Notice('无法保存嵌入尺寸：' + (error?.message || error));
+          }
+        };
+        wrapper.addEventListener('pointerdown', (event) => {
+          const rect = wrapper.getBoundingClientRect();
+          if (event.clientX >= rect.right - 20 && event.clientY >= rect.bottom - 20) {
+            manuallyResized = true;
+            resizeStart = { width: rect.width, height: frameBox.getBoundingClientRect().height };
+          }
+        });
+        const renderChild = new MarkdownRenderChild(wrapper);
+        ctx.addChild(renderChild);
+        renderChild.registerDomEvent(window, 'pointerup', () => {
+          if (resizeStart) window.setTimeout(saveSize, 0);
+        });
+
+        const iframe = frameBox.createEl('iframe');
         iframe.src = blobUrl;
         iframe.sandbox.add('allow-scripts');
         iframe.sandbox.add('allow-same-origin');
         iframe.style.width = '100%';
-        iframe.style.height = height;
+        iframe.style.height = '100%';
         iframe.style.border = '0';
         iframe.style.display = 'block';
         iframe.setAttribute('loading', 'lazy');
@@ -289,7 +383,7 @@ module.exports = class LocalHtmlEmbedPlugin extends Plugin {
           });
 
           const resizeToMaxPanelHeight = () => {
-            if (requestedHeight) return;
+            if (requestedHeight || manuallyResized) return;
 
             const activePanels = panels.map((panel) => panel.classList.contains('active'));
             const activeTabs = Array.from(doc.querySelectorAll('.tab')).map((tab) => tab.classList.contains('active'));
@@ -308,7 +402,7 @@ module.exports = class LocalHtmlEmbedPlugin extends Plugin {
             const bodyStyles = doc.defaultView.getComputedStyle(doc.body);
             const bodyPadding = parseFloat(bodyStyles.paddingTop) + parseFloat(bodyStyles.paddingBottom);
             const nextHeight = Math.ceil(tabsHeight + maxPanelHeight + bodyPadding + 48);
-            iframe.style.height = `${nextHeight}px`;
+            wrapper.style.height = `${nextHeight + meta.offsetHeight + 2}px`;
           };
 
           resizeToMaxPanelHeight();
